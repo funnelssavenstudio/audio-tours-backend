@@ -68,13 +68,29 @@ export async function createPeriod(
   startDate: string,
   endDate: string,
 ): Promise<PayrollPeriod> {
-  const rows = await query<PayrollPeriod>(
-    `INSERT INTO ext.payroll_period (start_date, end_date)
-     VALUES ($1::date, $2::date)
-     RETURNING uuid, start_date, end_date, status`,
-    [startDate, endDate],
-  );
-  return rows[0];
+  try {
+    const rows = await query<PayrollPeriod>(
+      `INSERT INTO ext.payroll_period (start_date, end_date)
+       VALUES ($1::date, $2::date)
+       RETURNING uuid, start_date, end_date, status`,
+      [startDate, endDate],
+    );
+    return rows[0];
+  } catch (e) {
+    // 23P01 = exclusion_violation: el constraint anti-solapamiento
+    // (payroll_period_no_overlap) rechaza quincenas que se pisan, lo que
+    // evitaria contar un mismo tour en dos periodos = doble pago.
+    if (
+      e &&
+      typeof e === 'object' &&
+      (e as { code?: string }).code === '23P01'
+    ) {
+      throw new Error(
+        'El periodo se superpone con una quincena existente (evita doble pago). Ajusta las fechas.',
+      );
+    }
+    throw e;
+  }
 }
 
 export async function listPeriods(): Promise<PayrollPeriod[]> {
@@ -144,13 +160,17 @@ export async function calculatePeriod(
 
   // Eventos finalizados con guia en el rango (fin inclusive). DISTINCT por si el
   // Rust permitiera filas duplicadas (guia, evento), para no contar dos veces.
+  // e.datetime es timestamptz (instante UTC). El negocio opera en Nueva York, asi
+  // que convertimos a la fecha LOCAL de NY antes de comparar con el rango de la
+  // quincena; de lo contrario, un tour de la tarde/noche en NY (que en UTC cae al
+  // dia siguiente) se liquidaria en la quincena equivocada.
   const events = await query<FinishedEvent>(
     `SELECT DISTINCT g.tour_guide_uuid AS user_uuid, e.uuid AS event_uuid
      FROM public.events e
      JOIN public.event_tour_guides g ON g.event_uuid = e.uuid
      WHERE e.progress = 'finished'
-       AND e.datetime >= $1::date
-       AND e.datetime < ($2::date + INTERVAL '1 day')`,
+       AND (e.datetime AT TIME ZONE 'America/New_York')::date >= $1::date
+       AND (e.datetime AT TIME ZONE 'America/New_York')::date <= $2::date`,
     [period.start_date, period.end_date],
   );
 
