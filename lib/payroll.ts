@@ -25,6 +25,10 @@ export interface PayrollItem {
   status: string;
   paid_at: string | null;
   detail: string[];
+  // true = el guia tiene tours en el periodo pero NO tenia tarifa vigente,
+  // asi que el monto quedo en 0. Sirve para que el panel lo marque y no se
+  // pague de menos en silencio.
+  missing_rate: boolean;
 }
 
 // --- Tarifas de guia ---
@@ -113,7 +117,7 @@ export async function getPeriod(uuid: string): Promise<PayrollPeriod | null> {
 export async function listItems(periodUuid: string): Promise<PayrollItem[]> {
   return query<PayrollItem>(
     `SELECT uuid, period_uuid, user_uuid, tours_count, amount, currency,
-            status, paid_at, detail
+            status, paid_at, detail, missing_rate
      FROM ext.payroll_item
      WHERE period_uuid = $1
      ORDER BY amount DESC`,
@@ -203,12 +207,15 @@ export async function calculatePeriod(
 
   for (const [userUuid, eventUuids] of byGuide) {
     const rate = rateByUser.get(userUuid);
+    // Sin tarifa vigente el monto queda en 0: lo marcamos para que el panel
+    // avise y no se pague de menos en silencio.
+    const missingRate = !rate;
     const amountPerTour = rate?.amount_per_tour ?? 0;
     const currency = rate?.currency ?? 'usd';
     await query(
       `INSERT INTO ext.payroll_item
-         (period_uuid, user_uuid, tours_count, amount, currency, detail)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+         (period_uuid, user_uuid, tours_count, amount, currency, detail, missing_rate)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
       [
         period.uuid,
         userUuid,
@@ -216,6 +223,7 @@ export async function calculatePeriod(
         eventUuids.length * amountPerTour,
         currency,
         JSON.stringify(eventUuids),
+        missingRate,
       ],
     );
   }
@@ -231,14 +239,67 @@ export async function calculatePeriod(
 
 // --- Items ---
 
+const ITEM_COLS =
+  `uuid, period_uuid, user_uuid, tours_count, amount, currency,
+   status, paid_at, detail, missing_rate`;
+
+/**
+ * Recalcula el estado del periodo a partir de sus items: queda en 'paid' cuando
+ * tiene items y ninguno sigue pendiente; vuelve a 'calculated' si queda alguno
+ * pendiente (p. ej. al deshacer un pago). No toca un periodo 'open' (sin
+ * calcular todavia).
+ */
+async function refreshPeriodStatus(periodUuid: string): Promise<void> {
+  await query(
+    `UPDATE ext.payroll_period p SET
+       status = CASE
+         WHEN EXISTS (SELECT 1 FROM ext.payroll_item i WHERE i.period_uuid = p.uuid)
+          AND NOT EXISTS (
+                SELECT 1 FROM ext.payroll_item i
+                WHERE i.period_uuid = p.uuid AND i.status <> 'paid')
+         THEN 'paid'
+         ELSE 'calculated'
+       END,
+       updated_at = now()
+     WHERE p.uuid = $1 AND p.status <> 'open'`,
+    [periodUuid],
+  );
+}
+
+/**
+ * Marca un item como pagado. Idempotente: solo transiciona pending -> paid, asi
+ * que volver a marcar uno ya pagado NO pisa su paid_at. Al terminar, si el
+ * periodo quedo todo pagado pasa a 'paid'.
+ */
 export async function markItemPaid(uuid: string): Promise<PayrollItem | null> {
-  const rows = await query<PayrollItem>(
+  await query(
     `UPDATE ext.payroll_item
      SET status = 'paid', paid_at = now(), updated_at = now()
-     WHERE uuid = $1
-     RETURNING uuid, period_uuid, user_uuid, tours_count, amount, currency,
-               status, paid_at, detail`,
+     WHERE uuid = $1 AND status = 'pending'`,
     [uuid],
   );
-  return rows[0] ?? null;
+  const rows = await query<PayrollItem>(
+    `SELECT ${ITEM_COLS} FROM ext.payroll_item WHERE uuid = $1`,
+    [uuid],
+  );
+  const item = rows[0] ?? null;
+  if (item) await refreshPeriodStatus(item.period_uuid);
+  return item;
+}
+
+/**
+ * Deshace el pago de un item: vuelve a 'pending' y borra paid_at. Si el periodo
+ * estaba 'paid', refreshPeriodStatus lo devuelve a 'calculated'.
+ */
+export async function markItemUnpaid(uuid: string): Promise<PayrollItem | null> {
+  const rows = await query<PayrollItem>(
+    `UPDATE ext.payroll_item
+     SET status = 'pending', paid_at = NULL, updated_at = now()
+     WHERE uuid = $1
+     RETURNING ${ITEM_COLS}`,
+    [uuid],
+  );
+  const item = rows[0] ?? null;
+  if (item) await refreshPeriodStatus(item.period_uuid);
+  return item;
 }
